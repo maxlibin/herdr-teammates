@@ -1,0 +1,11 @@
+id = "maxlibin.herdr-teammates"
+name = "Claude teammates"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Show each Claude Code agent-team teammate in its own herdr pane"
+platforms = ["macos", "linux"]
+
+[[actions]]
+id = "open"
+title = "Open a Claude team lead in a new tab"
+command = ["python3", "bin/open-team"]

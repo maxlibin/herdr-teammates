@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Answer the tmux commands Claude Code uses for teammates with herdr panes.
+
+Every call is appended to $HERDR_TEAMMATES_STATE/calls.log. A command or format
+this shim does not know fails with a clear error instead of pretending to work.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import socket
+import sys
+from pathlib import Path
+from typing import NamedTuple
+
+STATE = Path(os.environ["HERDR_TEAMMATES_STATE"])
+LEAD = "%0"
+
+# Flags that consume the next argument, per supported command.
+VALUE_FLAGS: dict[str, str] = {
+    "display-message": "tF",
+    "list-panes": "tF",
+    "split-window": "tlFc",
+    "respawn-pane": "tc",
+    "select-pane": "tTP",
+    "kill-pane": "t",
+    "set-option": "t",
+    "show-options": "t",
+    "select-layout": "t",
+    "resize-pane": "txy",
+}
+# tmux styling with no herdr equivalent, and layout that rebalance() already owns.
+COSMETIC = frozenset({"set-option", "select-layout", "resize-pane"})
+
+
+class ShimError(Exception):
+    """A tmux call that cannot be translated, or a herdr request that failed."""
+
+
+class Call(NamedTuple):
+    command: str
+    flags: dict[str, str]
+    args: list[str]
+
+
+def parse(argv: list[str]) -> Call:
+    """Split tmux arguments into command, flags and positional arguments."""
+    if not argv:
+        raise ShimError("tmux sessions are not available inside a herdr-teammates lead")
+    # Claude Code addresses its tmux server with a leading "-S <socket>"; herdr has only one.
+    command, *rest = argv[2:] if argv[0] == "-S" else argv
+    if command not in VALUE_FLAGS:
+        raise ShimError(f"unsupported tmux command: {shlex.join(argv)}")
+    flags: dict[str, str] = {}
+    while rest and rest[0].startswith("-") and rest[0] != "-":
+        token, rest = rest[0], rest[1:]
+        if token == "--":
+            break
+        for index, letter in enumerate(token[1:], start=1):
+            if letter in VALUE_FLAGS[command]:
+                attached = token[index + 1 :]
+                flags[letter] = attached if attached else rest[0]
+                rest = rest if attached else rest[1:]
+                break
+            flags[letter] = ""
+    return Call(command, flags, rest)
+
+
+def request(method: str, params: dict[str, object]) -> dict[str, object]:
+    """Send one request to the herdr socket and return its result."""
+    message = {"id": "herdr-teammates", "method": method, "params": params}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(10)
+        client.connect(os.environ["HERDR_SOCKET_PATH"])
+        client.sendall(json.dumps(message).encode() + b"\n")
+        with client.makefile("r", encoding="utf-8") as stream:
+            response = json.loads(stream.readline())
+    if "error" in response:
+        raise ShimError(f"herdr {method} {json.dumps(params)} failed: {json.dumps(response['error'])}")
+    return response["result"]
+
+
+def leaves(node: dict) -> list[str]:
+    if node["type"] == "pane":
+        return [node["pane_id"]]
+    return leaves(node["first"]) + leaves(node["second"])
+
+
+def even_ratios(node: dict, teammates: frozenset[str], path: list[bool]) -> list[tuple[list[bool], float]]:
+    """Return (path, ratio) for each split holding only teammates, giving every pane equal height."""
+    if node["type"] == "pane":
+        return []
+    first, every = leaves(node["first"]), leaves(node)
+    own = [(path, len(first) / len(every))] if set(every) <= teammates else []
+    return (
+        own
+        + even_ratios(node["first"], teammates, [*path, False])
+        + even_ratios(node["second"], teammates, [*path, True])
+    )
+
+
+def layout_root(lead: str) -> dict:
+    return request("layout.export", {"pane_id": lead})["layout"]["root"]
+
+
+def rebalance(panes: dict[str, str]) -> None:
+    teammates = frozenset(herdr for tmux, herdr in panes.items() if tmux != LEAD)
+    for path, ratio in even_ratios(layout_root(panes[LEAD]), teammates, []):
+        request("layout.set_split_ratio", {"pane_id": panes[LEAD], "path": path, "ratio": ratio})
+
+
+def live(panes: dict[str, str]) -> dict[str, str]:
+    present = frozenset(leaves(layout_root(panes[LEAD])))
+    return {tmux: herdr for tmux, herdr in panes.items() if herdr in present}
+
+
+def expand(template: str, pane: str) -> str:
+    """Fill in the tmux format variables Claude Code asks for."""
+    values = {
+        "pane_id": pane,
+        "window_id": "@0",
+        "session_name": "herdr",
+        "window_index": "0",
+        "window_name": "herdr",
+        "pane_dead": "0",
+    }
+
+    def value(match: re.Match[str]) -> str:
+        if match[1] not in values:
+            raise ShimError(f"unsupported tmux format variable: {match[0]}")
+        return values[match[1]]
+
+    return re.sub(r"#\{([^}]*)\}", value, template)
+
+
+def split(call: Call, panes: dict[str, str]) -> tuple[dict[str, str], str]:
+    """Open a teammate pane: first one right of the lead, later ones below the last teammate."""
+    teammates = [tmux for tmux in panes if tmux != LEAD]
+    size = call.flags.get("l", "50%")
+    # tmux -l sizes the new pane; herdr's ratio sizes the pane being split.
+    placement: dict[str, object] = (
+        {"target_pane_id": panes[teammates[-1]], "direction": "down", "ratio": 0.5}
+        if teammates
+        else {"target_pane_id": panes[LEAD], "direction": "right", "ratio": 1 - int(size.rstrip("%")) / 100}
+    )
+    result = request("pane.split", {**placement, "cwd": os.getcwd(), "focus": False})
+    counter = STATE / "next"
+    number = int(counter.read_text()) if counter.exists() else 1
+    counter.write_text(str(number + 1))
+    created = f"%{number}"
+    updated = {**panes, created: result["pane"]["pane_id"]}
+    rebalance(updated)
+    return updated, created
+
+
+def run_script(command: str) -> str:
+    """Return a script that closes the pane on success and keeps it open on failure."""
+    return (
+        f"{shlex.quote(os.environ['SHELL'])} -c {shlex.quote(command)}\n"
+        "code=$?\n"
+        '[ "$code" -eq 0 ] && exit 0\n'
+        "printf '\\nTeammate exited with status %s. Press Enter to close.\\n' \"$code\"\n"
+        "read -r _\n"
+    )
+
+
+def respawn(pane: str, herdr_pane: str, command: str) -> None:
+    # A script file avoids the terminal's line-length limit on long commands.
+    script = STATE / f"run-{pane.lstrip('%')}.sh"
+    if script.exists():
+        raise ShimError(f"pane {pane} already runs a teammate; restarting it in place is unsupported")
+    script.write_text(run_script(command))
+    line = f"exec /bin/sh {shlex.quote(str(script))}"
+    request("pane.send_input", {"pane_id": herdr_pane, "text": line, "keys": ["enter"]})
+
+
+def resolve(call: Call, panes: dict[str, str]) -> str:
+    pane = call.flags.get("t", LEAD)
+    if pane not in panes:
+        raise ShimError(f"can't find pane: {pane}")
+    return pane
+
+
+def handle(call: Call, panes: dict[str, str]) -> tuple[dict[str, str], str]:
+    """Run one tmux command and return the updated pane map and the text to print."""
+    if call.command in COSMETIC:
+        return panes, ""
+    if call.command == "show-options":
+        if call.args != ["default-shell"]:
+            raise ShimError(f"unsupported tmux option: {call.args}")
+        return panes, os.environ["SHELL"]
+    if call.command == "list-panes":
+        return panes, "\n".join(expand(call.flags["F"], pane) for pane in panes)
+    if call.command == "kill-pane":
+        # A teammate that exits closes its own pane first, so level the rest before resolving.
+        rebalance(panes)
+    pane = resolve(call, panes)
+    if call.command == "display-message":
+        return panes, expand(call.args[0], pane)
+    if call.command == "split-window":
+        # Claude Code holds a new pane open with "cat" until respawn-pane; the herdr shell does that.
+        if call.args not in ([], ["cat"]):
+            raise ShimError(f"unsupported split-window command: {shlex.join(call.args)}")
+        updated, created = split(call, panes)
+        return updated, expand(call.flags["F"], created) if "P" in call.flags else ""
+    if call.command == "respawn-pane":
+        respawn(pane, panes[pane], shlex.join(call.args) if len(call.args) > 1 else call.args[0])
+        return panes, ""
+    if call.command == "select-pane":
+        if "T" in call.flags:
+            request("pane.rename", {"pane_id": panes[pane], "label": call.flags["T"]})
+        return panes, ""
+    if call.command == "kill-pane":
+        if pane == LEAD:
+            raise ShimError("refusing to close the lead pane")
+        request("pane.close", {"pane_id": panes[pane]})
+        remaining = {tmux: herdr for tmux, herdr in panes.items() if tmux != pane}
+        rebalance(remaining)
+        return remaining, ""
+    raise ShimError(f"unhandled tmux command: {call.command}")
+
+
+def log(argv: list[str], outcome: str) -> None:
+    with (STATE / "calls.log").open("a") as stream:
+        stream.write(json.dumps({"argv": argv, "outcome": outcome}) + "\n")
+
+
+def main(argv: list[str]) -> str:
+    if argv == ["-V"]:
+        return "tmux 3.5a"
+    with (STATE / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state_file = STATE / "state.json"
+        panes, output = handle(parse(argv), live(json.loads(state_file.read_text())))
+        state_file.write_text(json.dumps(panes))
+    return output
+
+
+try:
+    text = main(sys.argv[1:])
+except ShimError as error:
+    log(sys.argv[1:], f"error: {error}")
+    sys.exit(f"tmux (herdr-teammates): {error}")
+log(sys.argv[1:], text)
+if text:
+    print(text)

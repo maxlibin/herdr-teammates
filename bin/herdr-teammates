@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Start Claude Code so its agent-team teammates open as herdr panes.
+
+Usage, inside a herdr pane: herdr-teammates [claude args...]
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+SHIM_DIR = Path(__file__).resolve().parent.parent / "shim"
+STATE_ROOT = Path.home() / ".local" / "state" / "herdr-teammates"
+
+
+def state_dir(lead_pane: str, pid: int) -> Path:
+    return STATE_ROOT / f"{lead_pane.replace(':', '-')}-{pid}"
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def remove_finished_state() -> None:
+    """Delete state left by leads that have exited; each directory name ends in its lead's pid."""
+    for directory in STATE_ROOT.glob("*-*"):
+        if not is_running(int(directory.name.rsplit("-", 1)[1])):
+            shutil.rmtree(directory)
+
+
+def launch_env(base: dict[str, str], state: Path, pid: int) -> dict[str, str]:
+    """Return an environment in which Claude Code believes it runs inside tmux."""
+    return {
+        **base,
+        "PATH": f"{SHIM_DIR}{os.pathsep}{base['PATH']}",
+        "TMUX": f"{state}/tmux.sock,{pid},0",
+        "TMUX_PANE": "%0",
+        "HERDR_TEAMMATES_STATE": str(state),
+        "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
+    }
+
+
+def main() -> None:
+    if os.environ.get("HERDR_ENV") != "1":
+        sys.exit("herdr-teammates: must be run inside a herdr pane (HERDR_ENV is not 1)")
+    if shutil.which("claude") is None:
+        sys.exit("herdr-teammates: the claude command was not found on PATH")
+    remove_finished_state()
+    lead_pane = os.environ["HERDR_PANE_ID"]
+    state = state_dir(lead_pane, os.getpid())
+    state.mkdir(parents=True, mode=0o700)
+    (state / "state.json").write_text(json.dumps({"%0": lead_pane}))
+    env = launch_env(dict(os.environ), state, os.getpid())
+    os.execvpe("claude", ["claude", "--teammate-mode", "tmux", *sys.argv[1:]], env)
+
+
+main()

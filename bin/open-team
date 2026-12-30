@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""herdr plugin action: open a tab in the focused pane's folder and start a team lead in it."""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+from pathlib import Path
+
+
+def herdr(*args: str) -> str:
+    return subprocess.run([os.environ["HERDR_BIN_PATH"], *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def main() -> None:
+    context = json.loads(os.environ["HERDR_PLUGIN_CONTEXT_JSON"])
+    created = herdr(
+        "tab", "create",
+        "--workspace", context["workspace_id"],
+        "--cwd", context["focused_pane_cwd"],
+        "--label", "team",
+        "--focus",
+    )
+    lead_pane = json.loads(created)["result"]["root_pane"]["pane_id"]
+    launcher = Path(__file__).resolve().parent / "herdr-teammates"
+    herdr("pane", "run", lead_pane, shlex.quote(str(launcher)))
+
+
+main()
