@@ -29,7 +29,7 @@ class ShimTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name)
-        (self.state / "state.json").write_text(json.dumps({"%0": self.lead}))
+        (self.state / "state.json").write_text(json.dumps({"%0": created["root_pane"]["terminal_id"]}))
 
     def tmux(self, *args: str) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "HERDR_TEAMMATES_STATE": str(self.state)}
@@ -40,6 +40,10 @@ class ShimTest(unittest.TestCase):
         split = self.tmux("split-window", "-d", "-t", target, *placement, "-P", "-F", "#{pane_id}", "--", "cat")
         self.assertEqual(split.returncode, 0, split.stderr)
         return split.stdout.strip()
+
+    def herdr_pane(self, mate: str) -> str:
+        terminal = json.loads((self.state / "state.json").read_text())[mate]
+        return next(pane["pane_id"] for pane in herdr("pane", "list")["panes"] if pane["terminal_id"] == terminal)
 
     def panes(self) -> list[str]:
         return self.tmux("list-panes", "-t", "@0", "-F", "#{pane_id}").stdout.split()
@@ -74,10 +78,23 @@ class ShimTest(unittest.TestCase):
     def test_failed_teammate_stays_open(self) -> None:
         mate = self.spawn("%0", "-h", "-l", "70%")
         self.tmux("respawn-pane", "-k", "-t", mate, "--", "exit 3")
-        pane = json.loads((self.state / "state.json").read_text())[mate]
+        pane = self.herdr_pane(mate)
         waited = ["herdr", "pane", "wait-output", pane, "--match", "exited with status 3", "--timeout", "20000"]
         subprocess.run(waited, check=True, stdout=subprocess.DEVNULL)
         self.assertEqual(self.panes(), ["%0", mate])
+
+    def test_moved_teammates_stay_tracked(self) -> None:
+        first = self.spawn("%0", "-h", "-l", "70%")
+        second = self.spawn(first, "-v")
+        herdr("pane", "move", self.herdr_pane(first), "--new-tab", "--no-focus")
+        herdr("pane", "move", self.herdr_pane(second), "--new-workspace", "--no-focus")
+        third = self.spawn(second, "-v")
+        self.assertEqual(self.panes(), ["%0", first, second, third])
+        self.assertEqual(len(self.teammate_heights()), 1)
+        for mate in (first, second, third):
+            killed = self.tmux("kill-pane", "-t", mate)
+            self.assertEqual(killed.returncode, 0, killed.stderr)
+        self.assertEqual(self.panes(), ["%0"])
 
     def test_unsupported_command_fails_loudly(self) -> None:
         result = self.tmux("new-window")

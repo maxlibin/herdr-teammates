@@ -112,9 +112,20 @@ def rebalance(panes: dict[str, str]) -> None:
         request("layout.set_split_ratio", {"pane_id": panes[LEAD], "path": path, "ratio": ratio})
 
 
-def live(panes: dict[str, str]) -> dict[str, str]:
-    present = frozenset(leaves(layout_root(panes[LEAD])))
-    return {tmux: herdr for tmux, herdr in panes.items() if herdr in present}
+def terminals() -> dict[str, str]:
+    """Return the current pane id of every terminal; terminal ids survive pane moves, pane ids may not."""
+    return {pane["terminal_id"]: pane["pane_id"] for pane in request("pane.list", {})["panes"]}
+
+
+def load_panes(state_file: Path) -> dict[str, str]:
+    current = terminals()
+    saved: dict[str, str] = json.loads(state_file.read_text())
+    return {tmux: current[terminal] for tmux, terminal in saved.items() if terminal in current}
+
+
+def save_panes(state_file: Path, panes: dict[str, str]) -> None:
+    by_pane = {pane: terminal for terminal, pane in terminals().items()}
+    state_file.write_text(json.dumps({tmux: by_pane[pane] for tmux, pane in panes.items() if pane in by_pane}))
 
 
 def expand(template: str, pane: str) -> str:
@@ -138,11 +149,12 @@ def expand(template: str, pane: str) -> str:
 
 def split(call: Call, panes: dict[str, str]) -> tuple[dict[str, str], str]:
     """Open a teammate pane: first one right of the lead, later ones below the last teammate."""
-    teammates = [tmux for tmux in panes if tmux != LEAD]
+    in_lead_tab = frozenset(leaves(layout_root(panes[LEAD])))
+    teammates = [herdr for tmux, herdr in panes.items() if tmux != LEAD and herdr in in_lead_tab]
     size = call.flags.get("l", "50%")
     # tmux -l sizes the new pane; herdr's ratio sizes the pane being split.
     placement: dict[str, object] = (
-        {"target_pane_id": panes[teammates[-1]], "direction": "down", "ratio": 0.5}
+        {"target_pane_id": teammates[-1], "direction": "down", "ratio": 0.5}
         if teammates
         else {"target_pane_id": panes[LEAD], "direction": "right", "ratio": 1 - int(size.rstrip("%")) / 100}
     )
@@ -234,8 +246,8 @@ def main(argv: list[str]) -> str:
     with (STATE / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state_file = STATE / "state.json"
-        panes, output = handle(parse(argv), live(json.loads(state_file.read_text())))
-        state_file.write_text(json.dumps(panes))
+        panes, output = handle(parse(argv), load_panes(state_file))
+        save_panes(state_file, panes)
     return output
 
 

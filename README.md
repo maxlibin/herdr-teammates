@@ -4,7 +4,7 @@ Show each [Claude Code agent-team](https://code.claude.com/docs/en/agent-teams) 
 
 ![A team lead on the left with three teammates stacked on the right](docs/screenshot.png)
 
-*Rendered from the terminal output of a real four-session team.*
+*Rendered from the terminal output of a real herdr session.*
 
 Claude Code can split teammates into panes in tmux and iTerm2 only. This herdr plugin answers Claude Code's tmux commands with herdr panes, so you don't need tmux.
 

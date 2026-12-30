@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -17,6 +18,12 @@ STATE_ROOT = Path.home() / ".local" / "state" / "herdr-teammates"
 
 def state_dir(lead_pane: str, pid: int) -> Path:
     return STATE_ROOT / f"{lead_pane.replace(':', '-')}-{pid}"
+
+
+def terminal_id(pane: str) -> str:
+    command = [os.environ["HERDR_BIN_PATH"], "pane", "get", pane]
+    response = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
+    return json.loads(response)["result"]["pane"]["terminal_id"]
 
 
 def is_running(pid: int) -> bool:
@@ -57,7 +64,7 @@ def main() -> None:
     lead_pane = os.environ["HERDR_PANE_ID"]
     state = state_dir(lead_pane, os.getpid())
     state.mkdir(parents=True, mode=0o700)
-    (state / "state.json").write_text(json.dumps({"%0": lead_pane}))
+    (state / "state.json").write_text(json.dumps({"%0": terminal_id(lead_pane)}))
     env = launch_env(dict(os.environ), state, os.getpid())
     os.execvpe("claude", ["claude", "--teammate-mode", "tmux", *sys.argv[1:]], env)
 

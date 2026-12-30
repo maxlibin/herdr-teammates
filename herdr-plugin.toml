@@ -1,6 +1,6 @@
 id = "maxlibin.herdr-teammates"
 name = "Claude teammates"
-version = "0.1.0"
+version = "0.1.1"
 min_herdr_version = "0.9.5"
 description = "Show each Claude Code agent-team teammate in its own herdr pane"
 platforms = ["macos", "linux"]
